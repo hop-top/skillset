@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run `claude plugin validate --strict` on the catalog. An empty catalog only
+# warns, which --strict turns into a failure, so it is skipped until a member joins.
+# Exit 0 ok or skipped, 1 invalid, 2 claude missing from PATH.
+set -euo pipefail
+
+root="${SKILLSET_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo "error: claude not found on PATH" >&2
+  exit 2
+fi
+
+count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["plugins"]))' \
+  "$root/.claude-plugin/marketplace.json")"
+if [ "$count" -eq 0 ]; then
+  echo "skip: catalog has no plugins yet (an empty catalog only warns)"
+  exit 0
+fi
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/skillset-validate.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+CLAUDE_CONFIG_DIR="$scratch" claude plugin validate --strict "$root" </dev/null

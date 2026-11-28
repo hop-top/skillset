@@ -1,0 +1,8 @@
+{
+  "name": "hop-top",
+  "owner": {
+    "name": "hop-top"
+  },
+  "description": "Claude Code plugins for hop-top tools, one catalog for every project.",
+  "plugins": []
+}

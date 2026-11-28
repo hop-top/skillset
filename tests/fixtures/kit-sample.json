@@ -1,0 +1,15 @@
+[
+  {
+    "name": "hop-top-kit",
+    "description": "Pick which kit port to build with. Use when choosing a language or SDK for a tool built on kit.",
+    "source": {
+      "source": "git-subdir",
+      "url": "https://github.com/hop-top/kit.git",
+      "path": "skills/hop-top-kit"
+    },
+    "homepage": "https://github.com/hop-top/kit/blob/main/skills/hop-top-kit/SKILL.md",
+    "license": "MIT",
+    "category": "development",
+    "keywords": ["hop-top", "kit", "agent-skill"]
+  }
+]

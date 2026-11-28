@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Install each named plugin from this catalog into a scratch Claude Code config
+# directory; fail unless it exposes exactly one skill.
+#   bin/smoke-install <plugin>...
+# Exit 0 ok, 1 check failed, 2 usage or claude missing from PATH.
+# SKILLSET_ROOT: catalog checkout to use (default: this checkout).
+set -euo pipefail
+
+MARKETPLACE=hop-top
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: bin/smoke-install <plugin>..." >&2
+  exit 2
+fi
+if ! command -v claude >/dev/null 2>&1; then
+  echo "error: claude not found on PATH" >&2
+  exit 2
+fi
+
+root="$(cd "${SKILLSET_ROOT:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/skillset-smoke.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+export CLAUDE_CONFIG_DIR="$scratch/config"
+mkdir -p "$CLAUDE_CONFIG_DIR"
+
+claude plugin marketplace add "$root" </dev/null
+
+rc=0
+for plugin in "$@"; do
+  claude plugin install "$plugin@$MARKETPLACE" </dev/null
+  details="$(claude plugin details "$plugin" </dev/null)"
+  skills="$(printf '%s\n' "$details" | sed -n 's/^ *Skills (\([0-9][0-9]*\)).*/\1/p' | head -n1)"
+  if [ "${skills:-}" = "1" ]; then
+    echo "ok: $plugin exposes 1 skill"
+  else
+    echo "error: $plugin exposes ${skills:-?} skills, want exactly 1" >&2
+    rc=1
+  fi
+done
+exit "$rc"

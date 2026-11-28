@@ -1,0 +1,14 @@
+{
+  "name": "hop-top",
+  "owner": {
+    "name": "fixture"
+  },
+  "description": "Fixture catalog",
+  "plugins": [
+    {
+      "name": "demo",
+      "source": "./plug",
+      "description": "d"
+    }
+  ]
+}
