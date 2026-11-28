@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Assemble .claude-plugin/marketplace.json from entries/<member>.json.
+
+  bin/assemble                           write the catalog
+  bin/assemble --check                   fail when the committed catalog is stale
+  bin/assemble --check-member M FILE     fail when entries/M.json differs from FILE
+  --root DIR                             marketplace root (default: this checkout)
+
+Exit 0 ok, 1 check or validation failure, 2 usage error.
+"""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+CATALOG = Path(".claude-plugin") / "marketplace.json"
+RESERVED_PREFIXES = ("claude-", "anthropic-", "anthropics-", "cc-plugin-")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+MEMBER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+# Display fields an entry may carry besides name and source.
+OPTIONAL = {"description", "homepage", "repository", "license", "keywords",
+            "category", "tags", "author", "displayName"}
+COMPONENT_KEYS = {"commands", "agents", "skills", "hooks", "outputStyles", "themes",
+                  "mcpServers", "lspServers", "userConfig", "channels", "strict"}
+SOURCE_FIELDS = {
+    "github": {"repo"},
+    "url": {"url"},
+    "git-subdir": {"url", "path"},
+}
+
+
+def check_https(label, url, errs):
+    if not isinstance(url, str) or not url.startswith("https://"):
+        errs.append(f"{label}: git URL must be https:// (got {url!r})")
+        return False
+    return True
+
+
+def check_source(label, src, errs):
+    if isinstance(src, str):
+        errs.append(f"{label}: relative-path source {src!r} refused; "
+                    "members are other repositories, use a source object")
+        return
+    if not isinstance(src, dict):
+        errs.append(f"{label}: source must be an object")
+        return
+    kind = src.get("source")
+    if kind not in SOURCE_FIELDS:
+        errs.append(f"{label}: source.source must be github, url or git-subdir "
+                    f"(got {kind!r})")
+        return
+    for key in src:
+        if key in ("ref", "sha"):
+            errs.append(f"{label}: source \"{key}\" refused; "
+                        "the plugin manifest is the version authority")
+        elif key != "source" and key not in SOURCE_FIELDS[kind]:
+            errs.append(f"{label}: source \"{key}\" not allowed for {kind}")
+    for key in SOURCE_FIELDS[kind]:
+        if not isinstance(src.get(key), str) or not src.get(key):
+            errs.append(f"{label}: source \"{key}\" required for {kind}")
+    if kind == "github":
+        repo = src.get("repo")
+        if isinstance(repo, str) and not REPO_RE.match(repo):
+            errs.append(f"{label}: source repo must be owner/repo (got {repo!r})")
+    else:
+        if isinstance(src.get("url"), str):
+            check_https(f"{label}: source url", src["url"], errs)
+    if kind == "git-subdir":
+        path = src.get("path")
+        if isinstance(path, str) and path and (
+                path.startswith("/") or ".." in path.split("/")):
+            errs.append(f"{label}: source path must be relative, without .. "
+                        f"(got {path!r})")
+
+
+def check_entry(label, entry, errs):
+    if not isinstance(entry, dict):
+        errs.append(f"{label}: entry must be an object")
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        errs.append(f"{label}: name required: letters, digits, '.', '_', '-', "
+                    f"starting with a letter or digit (got {name!r})")
+        name = None
+    elif name.lower().startswith(RESERVED_PREFIXES):
+        errs.append(f"{label}: name {name!r} uses a reserved prefix "
+                    f"({', '.join(RESERVED_PREFIXES)})")
+    if name:
+        label = f"{label} {name}"
+    if "source" not in entry:
+        errs.append(f"{label}: source required")
+    else:
+        check_source(label, entry["source"], errs)
+    for key in entry:
+        if key in ("name", "source"):
+            continue
+        if key == "version":
+            errs.append(f"{label}: \"version\" refused; "
+                        "the plugin manifest is the version authority")
+        elif key in ("ref", "sha"):
+            errs.append(f"{label}: \"{key}\" refused; "
+                        "the plugin manifest is the version authority")
+        elif key in COMPONENT_KEYS:
+            errs.append(f"{label}: component key \"{key}\" refused; "
+                        "components live in the plugin")
+        elif key not in OPTIONAL:
+            errs.append(f"{label}: unknown key \"{key}\"")
+    return name
+
+
+def load_members(root, errs):
+    """Return [(file name, entries)] in file-name order; validation errors go to errs."""
+    out = []
+    edir = root / "entries"
+    if not edir.is_dir():
+        errs.append("entries/: directory missing")
+        return out
+    seen = {}
+    for path in sorted(edir.iterdir(), key=lambda p: p.name):
+        if path.name.startswith("."):
+            continue
+        rel = f"entries/{path.name}"
+        if path.suffix != ".json" or not path.is_file() or not MEMBER_RE.match(path.stem):
+            errs.append(f"{rel}: only entries/<member>.json files allowed")
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errs.append(f"{rel}: unreadable JSON: {exc}")
+            continue
+        if not isinstance(data, list):
+            errs.append(f"{rel}: must be an array of plugin entries")
+            continue
+        for i, entry in enumerate(data):
+            name = check_entry(f"{rel}[{i}]", entry, errs)
+            if name is None:
+                continue
+            if name in seen:
+                errs.append(f"{rel}[{i}]: duplicate name \"{name}\" "
+                            f"(also in {seen[name]})")
+            else:
+                seen[name] = rel
+        out.append((path.name, data))
+    return out
+
+
+def render(root, errs):
+    try:
+        header = json.loads((root / "catalog.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        errs.append(f"catalog.json: unreadable: {exc}")
+        return None
+    members = load_members(root, errs)
+    if errs:
+        return None
+    doc = dict(header)
+    doc["plugins"] = [e for _, entries in members for e in entries]
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+def fail(errs):
+    for e in errs:
+        print(f"error: {e}", file=sys.stderr)
+    return 1
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="assemble", description=__doc__.split("\n")[0])
+    ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--check-member", nargs=2, metavar=("MEMBER", "FILE"))
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        return 2 if exc.code else 0
+    if args.check and args.check_member:
+        print("error: --check and --check-member are exclusive", file=sys.stderr)
+        return 2
+    root = Path(args.root)
+
+    if args.check_member:
+        member, file = args.check_member
+        mine = root / "entries" / f"{member}.json"
+        try:
+            a = json.loads(mine.read_text(encoding="utf-8"))
+            b = json.loads(Path(file).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return fail([f"cannot compare member {member}: {exc}"])
+        if a != b:
+            return fail([f"entries/{member}.json differs from {file}; "
+                         f"run: cp {file} entries/{member}.json && bin/assemble"])
+        return 0
+
+    errs = []
+    text = render(root, errs)
+    if errs:
+        return fail(errs)
+    target = root / CATALOG
+    if args.check:
+        try:
+            current = target.read_text(encoding="utf-8")
+        except OSError:
+            return fail([f"{CATALOG} missing; run: bin/assemble"])
+        if current != text:
+            return fail([f"{CATALOG} is stale; run: bin/assemble"])
+        return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(target)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
